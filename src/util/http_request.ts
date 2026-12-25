@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { raceWithAbort } from "#src/util/abort.js";
 import type { ProgressListener } from "#src/util/progress_listener.js";
 
 export class HttpError extends Error {
@@ -73,6 +74,7 @@ export class HttpError extends Error {
 }
 
 const maxAttempts = 32;
+const maxServerErrorAttempts = 5;
 const minDelayMilliseconds = 500;
 const maxDelayMilliseconds = 10000;
 
@@ -91,17 +93,42 @@ export function pickDelay(attemptNumber: number): number {
 }
 
 /**
+ * Waits before a request is retried.  Rejects as soon as `signal` is aborted.
+ */
+function waitToRetry(
+  attemptNumber: number,
+  signal: AbortSignal | null | undefined,
+) {
+  return raceWithAbort(
+    new Promise((resolve) => setTimeout(resolve, pickDelay(attemptNumber))),
+    signal ?? undefined,
+  );
+}
+
+/**
+ * Indicates whether the request only reads, such that it is safe to send it again even if the server
+ * may have acted on it already.
+ */
+function isReadRequest(input: RequestInfo, init: RequestInit | undefined) {
+  const method =
+    init?.method ?? (typeof input === "string" ? "GET" : input.method);
+  return method === "GET" || method === "HEAD";
+}
+
+/**
  * Issues a `fetch` request.
  *
  * If the request fails due to an HTTP status outside `[200, 300)`, throws an `HttpError`.  If the
  * request fails due to a network or CORS restriction, throws an `HttpError` with a `status` of `0`.
  *
- * If the request fails due to a transient error (429, 503, 504), retry.
+ * If the request fails due to a transient error (429, 503, 504), retry.  A `GET` or `HEAD` request is
+ * also retried, fewer times, if it fails due to a server error that may be transient (500, 502).
  */
 export async function fetchOk(
   input: RequestInfo,
   init?: RequestInitWithProgress,
 ): Promise<Response> {
+  let serverErrorAttempt = 0;
   for (let requestAttempt = 0; ;) {
     init?.signal?.throwIfAborted();
     let response: Response;
@@ -117,9 +144,16 @@ export async function fetchOk(
         // 503: Service unavailable.  Retry.
         // 504: Gateway timeout.  Can occur if the server takes too long to reply.  Retry.
         if (++requestAttempt !== maxAttempts) {
-          await new Promise((resolve) =>
-            setTimeout(resolve, pickDelay(requestAttempt - 1)),
-          );
+          await waitToRetry(requestAttempt - 1, init?.signal);
+          continue;
+        }
+      }
+      if ((status === 500 || status === 502) && isReadRequest(input, init)) {
+        // 500: Internal server error.  S3 and GCS ask clients to retry.
+        // 502: Bad gateway.  Retry.
+        // Either may also be permanent, for example due to a bug in the server.
+        if (++serverErrorAttempt !== maxServerErrorAttempts) {
+          await waitToRetry(serverErrorAttempt - 1, init?.signal);
           continue;
         }
       }
